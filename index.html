@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rastreo de Tráiler en Tiempo Real - Kenworth T680</title>
+    
+    <!-- Librerías de mapas y base de datos en tiempo real -->
+    <link rel="stylesheet" href="https://unpkg.com" />
+    <script src="https://gstatic.com"></script>
+    <script src="https://gstatic.com"></script>
+
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; }
+        html, body, #map { height: 100%; width: 100%; background-color: #192229; }
+        .leaflet-container { background: #192229; }
+
+        /* Tarjeta informativa flotante superior */
+        .info-card {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%); z-index: 1000;
+            background: rgba(30, 41, 51, 0.95); backdrop-filter: blur(10px);
+            border: 1px solid rgba(255,255,255,0.1); padding: 15px 25px; border-radius: 16px;
+            color: white; box-shadow: 0 10px 30px rgba(0,0,0,0.5); text-align: center; min-width: 280px;
+        }
+        .info-card h2 { font-size: 16px; font-weight: 600; text-transform: uppercase; color: #fff; }
+        .status { font-size: 14px; font-weight: bold; margin: 5px 0; }
+        .online { color: #00e676; }
+        .offline { color: #ff5252; }
+        .speed { font-size: 13px; color: #a0aec0; }
+
+        /* Cintillo de advertencia para el Celular Emisor */
+        #transmitter-panel {
+            display: none; position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+            z-index: 2000; background: #ff5252; color: white; padding: 15px 25px;
+            border-radius: 50px; font-weight: bold; text-align: center;
+            box-shadow: 0 0 20px rgba(255, 82, 82, 0.6); animation: pulse 2s infinite;
+        }
+        @keyframes pulse {
+            0% { transform: translateX(-50%) scale(1); }
+            50% { transform: translateX(-50%) scale(1.03); }
+            100% { transform: translateX(-50%) scale(1); }
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Panel de control de información superior -->
+    <div class="info-card">
+        <h2>KENWORTH T680</h2>
+        <div id="status-text" class="status offline">● Buscando señal...</div>
+        <div id="speed-text" class="speed">Velocidad: 0 km/h</div>
+    </div>
+
+    <!-- Indicador exclusivo para el teléfono transmisor -->
+    <div id="transmitter-panel">📡 TRANSMITIENDO GPS EN VIVO (MANTÉN PANTALLA ENCENDIDA)</div>
+    
+    <!-- Contenedor donde se dibuja el mapa -->
+    <div id="map"></div>
+
+    <script src="https://unpkg.com"></script>
+    <script>
+        // CONFIGURACIÓN DIRECTA A TU BASE DE DATOS DE FIREBASE
+        const firebaseConfig = {
+            databaseURL: "https://firebaseio.com"
+        };
+        firebase.initializeApp(firebaseConfig);
+        const db = firebase.database().ref("tracking_t680");
+
+        // COORDENADAS INICIALES EN LEÓN, GTO (CP 37294)
+        const leonLat = 21.1415;
+        const leonLng = -101.6245;
+
+        // Crear mapa con estilo oscuro moderno
+        const map = L.map('map', { zoomControl: false }).setView([leonLat, leonLng], 13);
+        L.tileLayer('https://{s}://{z}/{x}/{y}{r}.png', {
+            attribution: '© OpenStreetMap'
+        }).addTo(map);
+
+        // Ícono personalizado del Tráiler Rojo
+        const trailerIcon = L.icon({
+            iconUrl: 'https://flaticon.com',
+            iconSize: [45, 45],
+            iconAnchor: [22, 22]
+        });
+
+        let marker = null;
+        let routeLine = L.polyline([], { color: '#00e676', weight: 4, opacity: 0.8 }).addTo(map);
+
+        // Identificar el modo de ejecución mediante la URL (?transmitir=true)
+        const urlParams = new URLSearchParams(window.location.search);
+        const esTransmisor = urlParams.get('transmitir') === 'true';
+
+        // ==========================================
+        // MODO EMISOR (Celular oculto en el Tráiler)
+        // ==========================================
+        if (esTransmisor) {
+            document.getElementById('transmitter-panel').style.display = 'block';
+            document.getElementById('status-text').className = "status online";
+            document.getElementById('status-text').innerText = "● Transmitiendo Ubicación";
+
+            if ("geolocation" in navigator) {
+                // Rastreo continuo por hardware con alta precisión
+                navigator.geolocation.watchPosition((position) => {
+                    const gpsData = {
+                        lat: position.coords.latitude,
+                        lng: position.coords.longitude,
+                        velocidad: position.coords.speed ? Math.round(position.coords.speed * 3.6) : 0, 
+                        timestamp: Date.now()
+                    };
+                    
+                    // Enviar coordenadas actualizadas a la nube
+                    db.set(gpsData);
+                    actualizarInterfaz(gpsData.lat, gpsData.lng, gpsData.velocidad);
+
+                }, (error) => {
+                    console.error("Error de GPS:", error);
+                    alert("Error: Por favor activa la localización de Alta Precisión en el teléfono.");
+                }, {
+                    enableHighAccuracy: true,
+                    maximumAge: 0,
+                    timeout: 4000
+                });
+            } else {
+                alert("El navegador de este teléfono no soporta localización.");
+            }
+        } 
+        
+        // ==========================================
+        // MODO RECEPTOR (Cuenta Espejo para el Cliente)
+        // ==========================================
+        else {
+            db.on("value", (snapshot) => {
+                const datos = snapshot.val();
+                if (datos) {
+                    // Si el celular lleva más de 90 segundos sin enviar paquetes de datos, se asume desconectado
+                    const limiteTiempo = Date.now() - 90000;
+                    const estaActivo = datos.timestamp > limiteTiempo;
+
+                    const statusTxt = document.getElementById('status-text');
+                    if (estaActivo) {
+                        statusTxt.className = "status online";
+                        statusTxt.innerText = "● En Ruta (Tiempo Real)";
+                        document.getElementById('speed-text').innerText = `Velocidad: ${datos.velocidad} km/h`;
+                    } else {
+                        statusTxt.className = "status offline";
+                        statusTxt.innerText = "● Última posición conocida (Desconectado)";
+                        document.getElementById('speed-text').innerText = "Velocidad: 0 km/h";
+                    }
+
+                    actualizarInterfaz(datos.lat, datos.lng, datos.velocidad);
+                }
+            });
+        }
+
+        // Dibuja el rastro, mueve el ícono del camión y centra el mapa
+        function actualizarInterfaz(lat, lng, velocidad) {
+            const puntoActual = [lat, lng];
+
+            if (!marker) {
+                marker = L.marker(puntoActual, { icon: trailerIcon }).addTo(map);
+                map.setView(puntoActual, 15);
+            } else {
+                marker.setLatLng(puntoActual);
+            }
+
+            routeLine.addLatLng(puntoActual);
+            map.panTo(puntoActual);
+        }
+    </script>
+</body>
+</html>
